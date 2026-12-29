@@ -1,3 +1,4 @@
+import { SERVER_AUTHORED_MESSAGE_FILTER } from '@librechat/data-schemas';
 import type { MessageMethods } from '@librechat/data-schemas';
 import type { TCustomConfig } from 'librechat-data-provider';
 import { resolveLangfuseTenantDestination } from './tenantDestinations';
@@ -11,12 +12,18 @@ export interface LangfuseSessionLinkParams {
   getMessages: MessageMethods['getMessages'];
 }
 
-export async function resolveLangfuseSessionUrl({
+export interface LangfuseSession {
+  url: string;
+  /** Identity of the project `url` opens (see `getLangfuseDestinationId`). */
+  destinationId: string;
+}
+
+export async function resolveLangfuseSession({
   config,
   conversationId,
   userId,
   getMessages,
-}: LangfuseSessionLinkParams): Promise<string | null> {
+}: LangfuseSessionLinkParams): Promise<LangfuseSession | null> {
   if (!isLangfuseConnectionAvailable()) {
     return null;
   }
@@ -32,6 +39,7 @@ export async function resolveLangfuseSessionUrl({
     {
       user: userId,
       conversationId,
+      ...SERVER_AUTHORED_MESSAGE_FILTER,
       langfuseSampled: true,
       langfuseDestinationIds: destinationId,
     },
@@ -45,5 +53,11 @@ export async function resolveLangfuseSessionUrl({
   const sessionUrl = new URL(destination.baseUrl);
   const basePath = sessionUrl.pathname.replace(/\/+$/, '');
   sessionUrl.pathname = `${basePath}/project/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(conversationId)}`;
-  return sessionUrl.toString();
+  return { url: sessionUrl.toString(), destinationId };
+}
+
+export async function resolveLangfuseSessionUrl(
+  params: LangfuseSessionLinkParams,
+): Promise<string | null> {
+  return (await resolveLangfuseSession(params))?.url ?? null;
 }

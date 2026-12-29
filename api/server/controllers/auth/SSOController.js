@@ -6,7 +6,14 @@ const { setAuthTokens } = require('~/server/services/AuthService');
 const { findUser, createUser, updateUser } = require('~/models');
 
 const ADMIN_ROLES = ['super_admin', 'company_admin'];
-const VALID_ROLES = ['super_admin', 'company_admin', 'company_user', 'manager', 'client_user', 'mid_level_user'];
+const VALID_ROLES = [
+  'super_admin',
+  'company_admin',
+  'company_user',
+  'manager',
+  'client_user',
+  'mid_level_user',
+];
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function mapRole(phpRole) {
@@ -94,6 +101,9 @@ const ssoController = async (req, res) => {
     }
 
     await setAuthTokens(user._id, res);
+    // Tells the browser this is a new sign-in, so the 5-hour idle logout starts again
+    // (client/src/hooks/useInactivityLogout.ts). It holds no secret and lasts one minute.
+    res.cookie('fresh_sign_in', '1', { maxAge: 60 * 1000, sameSite: 'lax', path: '/' });
     return res.redirect(process.env.DOMAIN_CLIENT);
   } catch (err) {
     logger.error('[ssoController] SSO authentication error:', err);

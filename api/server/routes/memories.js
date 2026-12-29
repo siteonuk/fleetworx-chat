@@ -1,6 +1,7 @@
 const express = require('express');
+const { isValidMemoryKey } = require('@librechat/data-schemas');
 const {
-  Tokenizer,
+  countTokens,
   generateCheckAccess,
   getMemoryAgentIdParam,
   createAgentMemoryPartitionMiddleware,
@@ -13,7 +14,6 @@ const {
   PermissionBits,
   ResourceType,
   Permissions,
-  SystemRoles,
 } = require('librechat-data-provider');
 const { checkPermission, findAccessibleResources } = require('~/server/services/PermissionService');
 const { hasCapability } = require('~/server/middleware/roles/capabilities');
@@ -31,7 +31,7 @@ const {
   getAgents,
 } = require('~/models');
 const { requireJwtAuth, configMiddleware } = require('~/server/middleware');
-const { getAdminUserIds } = require('~/server/utils/sharedMemory');
+const { isAdmin, getMemoryReadIds, getMemoryOwnerId } = require('~/server/utils/sharedMemory');
 
 const router = express.Router();
 
@@ -63,10 +63,13 @@ const checkMemoryOptOut = generateCheckAccess({
   getRoleByName,
 });
 const opaqueMemoryHandlers = createMemoryManagementHandlers({
-  setMemoryById,
-  deleteMemoryById,
+  /** Admins share their memories, so the one being changed may belong to another admin. */
+  setMemoryById: async (params) =>
+    setMemoryById({ ...params, userId: await getMemoryOwnerId(params) }),
+  deleteMemoryById: async (params) =>
+    deleteMemoryById({ ...params, userId: await getMemoryOwnerId(params) }),
   projectStoredMemories,
-  countTokens: (value) => Tokenizer.getTokenCount(value, 'o200k_base'),
+  countTokens,
 });
 
 router.use(requireJwtAuth);
@@ -137,9 +140,7 @@ const withAgentNames = async (memories, user) => {
  */
 router.get('/', checkMemoryRead, configMiddleware, async (req, res) => {
   try {
-const memoryUserIds =
-      req.user.role === SystemRoles.ADMIN ? await getAdminUserIds() : req.user.id;
-    const memories = await getAllUserMemories(memoryUserIds);
+    const memories = await getAllUserMemories(await getMemoryReadIds(req.user));
     const projectedMemories = projectStoredMemories(memories, req.config?.filters);
 
     const sortedMemories = (await withAgentNames(projectedMemories, req.user)).sort(
@@ -192,6 +193,12 @@ router.post('/', createMemoryMiddleware, async (req, res) => {
     return res.status(400).json({ error: 'Value is required and must be a non-empty string.' });
   }
 
+  if (!isValidMemoryKey(key.trim())) {
+    return res.status(400).json({
+      error: 'Key must only contain lowercase letters and underscores.',
+    });
+  }
+
   const appConfig = req.config;
   const memoryConfig = appConfig?.memory;
   const charLimit = memoryConfig?.charLimit || 10000;
@@ -214,12 +221,10 @@ router.post('/', createMemoryMiddleware, async (req, res) => {
   }
 
   try {
-    const memoryUserId = req.user.id;
-    const memoryReadIds =
-      req.user.role === SystemRoles.ADMIN ? await getAdminUserIds() : memoryUserId;
-    const tokenCount = Tokenizer.getTokenCount(value, 'o200k_base');
+    const memoryReadIds = await getMemoryReadIds(req.user);
+    const tokenCount = await countTokens(value);
 
-const memories = await getAllUserMemories(memoryReadIds);
+    const memories = await getUserMemories({ userId: memoryReadIds, agentId });
 
     const appConfig = req.config;
     const memoryConfig = appConfig?.memory;
@@ -238,7 +243,7 @@ const memories = await getAllUserMemories(memoryReadIds);
     }
 
     const result = await createMemory({
-      userId: memoryUserId,
+      userId: req.user.id,
       key: key.trim(),
       value: value.trim(),
       tokenCount,
@@ -249,7 +254,7 @@ const memories = await getAllUserMemories(memoryReadIds);
       return res.status(500).json({ error: 'Failed to create memory.' });
     }
 
-const updatedMemories = await getAllUserMemories(memoryReadIds);
+    const updatedMemories = await getUserMemories({ userId: memoryReadIds, agentId });
     const newMemory = updatedMemories.find((m) => m.key === key.trim());
 
     res.status(201).json({ created: true, memory: newMemory });
@@ -322,7 +327,18 @@ router.patch('/:key', updateMemoryMiddleware, async (req, res) => {
     return res.status(400).json({ error: 'Value is required and must be a non-empty string.' });
   }
 
-  const newKey = bodyKey || urlKey;
+  if (bodyKey !== undefined && typeof bodyKey !== 'string') {
+    return res.status(400).json({ error: 'Key must be a string.' });
+  }
+
+  const newKey = bodyKey === undefined ? urlKey : bodyKey.trim();
+
+  if (newKey !== urlKey && !isValidMemoryKey(newKey)) {
+    return res.status(400).json({
+      error: 'Key must only contain lowercase letters and underscores.',
+    });
+  }
+
   const appConfig = req.config;
   const memoryConfig = appConfig?.memory;
   const charLimit = memoryConfig?.charLimit || 10000;
@@ -344,18 +360,17 @@ router.patch('/:key', updateMemoryMiddleware, async (req, res) => {
   }
 
   try {
-    const memoryReadIds =
-      req.user.role === SystemRoles.ADMIN ? await getAdminUserIds() : req.user.id;
-    const tokenCount = Tokenizer.getTokenCount(value, 'o200k_base');
+    const memoryReadIds = await getMemoryReadIds(req.user);
+    const tokenCount = await countTokens(value);
 
-const memories = await getAllUserMemories(memoryReadIds);
+    const memories = await getUserMemories({ userId: memoryReadIds, agentId });
     const existingMemory = memories.find((m) => m.key === urlKey);
 
     if (!existingMemory) {
       return res.status(404).json({ error: 'Memory not found.' });
     }
 
-    const ownerId = existingMemory.userId;
+    const ownerId = isAdmin(req.user) ? existingMemory.userId : req.user.id;
 
     if (newKey !== urlKey) {
       const keyExists = memories.find((m) => m.key === newKey);
@@ -375,7 +390,7 @@ const memories = await getAllUserMemories(memoryReadIds);
         return res.status(500).json({ error: 'Failed to create new memory.' });
       }
 
-const deleteResult = await deleteMemory({ userId: ownerId, key: urlKey, agentId });
+      const deleteResult = await deleteMemory({ userId: ownerId, key: urlKey, agentId });
       if (!deleteResult.ok) {
         return res.status(500).json({ error: 'Failed to delete old memory.' });
       }
@@ -393,7 +408,7 @@ const deleteResult = await deleteMemory({ userId: ownerId, key: urlKey, agentId 
       }
     }
 
-const updatedMemories = await getAllUserMemories(memoryReadIds);
+    const updatedMemories = await getUserMemories({ userId: memoryReadIds, agentId });
     const updatedMemory = updatedMemories.find((m) => m.key === newKey);
 
     res.json({ updated: true, memory: updatedMemory });
@@ -412,16 +427,18 @@ router.delete('/:key', checkMemoryDelete, validateDeletedAgentPartition, async (
   const agentId = getMemoryAgentIdParam(req.query.agentId);
 
   try {
-const memoryReadIds =
-      req.user.role === SystemRoles.ADMIN ? await getAdminUserIds() : req.user.id;
-    const memories = await getAllUserMemories(memoryReadIds);
-    const existingMemory = memories.find((m) => m.key === key);
+    let ownerId = req.user.id;
+    if (isAdmin(req.user)) {
+      const memoryReadIds = await getMemoryReadIds(req.user);
+      const memories = await getUserMemories({ userId: memoryReadIds, agentId });
+      ownerId = memories.find((m) => m.key === key)?.userId;
+    }
 
-    if (!existingMemory) {
+    if (!ownerId) {
       return res.status(404).json({ error: 'Memory not found.' });
     }
 
-    const result = await deleteMemory({ userId: existingMemory.userId, key, agentId });
+    const result = await deleteMemory({ userId: ownerId, key, agentId });
 
     if (!result.ok) {
       return res.status(404).json({ error: 'Memory not found.' });

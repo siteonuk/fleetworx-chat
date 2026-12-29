@@ -1,15 +1,17 @@
-# v0.8.8-rc1
-# syntax=docker/dockerfile:1.4   ← enables BuildKit cache mounts
+# syntax=docker/dockerfile:1.4
+# v0.8.9
 
 # Base node image
-FROM node:24.16.0-alpine AS node
+FROM docker.io/library/node:24.22.3-alpine AS node
 
 RUN apk upgrade --no-cache
-RUN apk add --no-cache jemalloc
+RUN apk add --no-cache bash jemalloc
 RUN apk add --no-cache python3 py3-pip uv
 
 # Set environment variable to use jemalloc
 ENV LD_PRELOAD=/usr/lib/libjemalloc.so.2
+# Disable dependency installation analytics before any npm lifecycle scripts run.
+ENV SCARF_ANALYTICS=false
 
 # Add `uv` for extended MCP support
 COPY --from=ghcr.io/astral-sh/uv:0.9.5-python3.12-alpine /usr/local/bin/uv /usr/local/bin/uvx /bin/
@@ -32,11 +34,13 @@ COPY --chown=node:node client/package.json ./client/package.json
 COPY --chown=node:node packages/data-provider/package.json ./packages/data-provider/package.json
 COPY --chown=node:node packages/data-schemas/package.json ./packages/data-schemas/package.json
 COPY --chown=node:node packages/api/package.json ./packages/api/package.json
+COPY --chown=node:node vendor/code ./vendor/code
+COPY --chown=node:node packages/chat/package.json ./packages/chat/package.json
 
 # ── Install deps – cache persists on the local machine between builds ──
 RUN --mount=type=cache,id=librechat-npm,target=/root/.npm,uid=1000,gid=1000 \
     touch .env ; \
-mkdir -p /app/client/public/images /app/logs /app/uploads /app/skill /app/data ; \
+    mkdir -p /app/client/public/images /app/logs /app/uploads /app/skill /app/data ; \
     chmod 1777 /app/data ; \
     npm config set fetch-retry-maxtimeout 600000 ; \
     npm config set fetch-retries 5 ; \
@@ -56,10 +60,11 @@ mkdir -p /app/client/public/images /app/logs /app/uploads /app/skill /app/data ;
 # ── Copy source ──
 COPY --chown=node:node . .
 
+ARG VITE_MCP_SANDBOX_URL=
 # ── Build frontend – Vite build cache persists between builds ──
 RUN --mount=type=cache,id=librechat-vite,target=/app/node_modules/.vite,uid=1000,gid=1000 \
     NODE_OPTIONS="--max-old-space-size=${NODE_MAX_OLD_SPACE_SIZE}" npm run frontend && \
-    npm prune --production && \
+    npm prune --omit=dev --no-audit --no-fund && \
     npm cache clean --force
 
 # Optional build metadata surfaced in Settings -> About for support triage.

@@ -1,11 +1,9 @@
-import { logger } from '@librechat/data-schemas';
 import {
   MAX_PII_CUSTOM_PATTERNS_TOTAL,
   MAX_PII_CUSTOM_REGEX_CHARACTERS,
   MAX_PII_CUSTOM_REGEX_INSTRUCTIONS,
   MAX_PII_PATTERN_ID_LENGTH,
   MAX_PII_PATTERNS_PER_SOURCE,
-  getPiiRegexProgramSize,
 } from 'librechat-data-provider';
 import type {
   FilterPiiAction,
@@ -30,7 +28,9 @@ import {
   isContentTraversalLimitError,
   isContentTraversalProtected,
 } from './adapters/nested';
+import { getPiiRegexProgramSize } from './programSize';
 import { isLegacyPiiFragment } from './legacy';
+import { recordAuditFinding } from './audit';
 
 interface CompiledFilter {
   readonly detectorId: string;
@@ -47,6 +47,9 @@ export interface ContentInspectionConfig {
 }
 
 export interface ConfiguredContentInspector {
+  readonly hasAuditRules: boolean;
+  /** Selects extraction work using the same compiled rules as inspection. */
+  shouldInspect(fragment: TextContentFragment): boolean;
   createSession(): ConfiguredContentInspectionSession;
   inspect(fragments: Iterable<TextContentFragment>): ProtectionFinding | null;
 }
@@ -302,6 +305,12 @@ function compilePlans(plans: readonly FilterCompilationPlan[]): readonly Compile
   return compiled;
 }
 
+function selectsFragment(rule: CompiledFilter, fragment: TextContentFragment): boolean {
+  return (
+    (rule.fields == null || rule.fields.has(fragment.field)) && rule.applies?.(fragment) !== false
+  );
+}
+
 function createInspector(rules: readonly CompiledFilter[]): ConfiguredContentInspector {
   const hasAuditRules = rules.some((rule) => rule.action === 'audit');
   const rulesBySource = new Map<ContentSource, Array<readonly [number, CompiledFilter]>>();
@@ -327,10 +336,7 @@ function createInspector(rules: readonly CompiledFilter[]): ConfiguredContentIns
     }
     let firstBlockingFinding: ProtectionFinding | null = null;
     for (const [ruleIndex, rule] of sourceRules) {
-      if (rule.fields != null && !rule.fields.has(fragment.field)) {
-        continue;
-      }
-      if (rule.applies?.(fragment) === false) {
+      if (!selectsFragment(rule, fragment)) {
         continue;
       }
       const inspectedText = (inspectedTextByRule[ruleIndex] ??= new Set<string>());
@@ -347,7 +353,7 @@ function createInspector(rules: readonly CompiledFilter[]): ConfiguredContentIns
           detectorId: rule.detectorId,
         };
         if (rule.action === 'audit') {
-          const auditMetadata = {
+          recordAuditFinding({
             action: rule.action,
             detectorId: configuredFinding.detectorId,
             ruleId: configuredFinding.ruleId,
@@ -355,11 +361,7 @@ function createInspector(rules: readonly CompiledFilter[]): ConfiguredContentIns
             source: configuredFinding.source,
             field: configuredFinding.field,
             provenance: configuredFinding.provenance,
-          };
-          logger.info(
-            `[content-filter] Audit-only finding ${JSON.stringify(auditMetadata)}`,
-            auditMetadata,
-          );
+          });
           continue;
         }
         firstBlockingFinding ??= configuredFinding;
@@ -398,6 +400,13 @@ function createInspector(rules: readonly CompiledFilter[]): ConfiguredContentIns
   };
 
   return {
+    hasAuditRules,
+    shouldInspect(fragment) {
+      return (
+        rulesBySource.get(fragment.source)?.some(([, rule]) => selectsFragment(rule, fragment)) ===
+        true
+      );
+    },
     createSession,
     inspect(fragments) {
       return inspect(fragments, new Array(rules.length));
