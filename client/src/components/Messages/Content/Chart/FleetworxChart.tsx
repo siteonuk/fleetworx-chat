@@ -141,7 +141,7 @@ const FleetworxChart: React.FC<FleetworxChartProps> = memo(({ children }) => {
 
     if (looksLikeStreaming) {
       return (
-        <div className="my-3 flex items-center gap-2 rounded-xl border border-border-light bg-white p-6 dark:bg-white">
+        <div className="border-border-light my-3 flex items-center gap-2 rounded-xl border bg-white p-6 dark:bg-white">
           <div className="h-4 w-4 animate-spin rounded-full border-2 border-blue-500 border-t-transparent" />
           <span className="text-sm text-gray-500">Loading chart...</span>
         </div>
@@ -277,7 +277,7 @@ const FleetworxChart: React.FC<FleetworxChartProps> = memo(({ children }) => {
     'rounded-md bg-white/90 p-1.5 text-gray-600 shadow-sm ring-1 ring-gray-200 transition hover:bg-gray-100 hover:text-gray-900';
 
   const toolbar = (
-    <div className="absolute right-1 top-1 z-10 flex gap-1">
+    <div className="absolute top-1 right-1 z-10 flex gap-1">
       {isCartesian && (
         <>
           <button

@@ -1,7 +1,13 @@
-import mongoose from 'mongoose';
-import { logger } from '@librechat/data-schemas';
 import { INTERRUPT } from '@langchain/langgraph-checkpoint';
-import { MongoDBSaver } from '@langchain/langgraph-checkpoint-mongodb';
+import {
+  logger,
+  setupCheckpointIndexes,
+  CheckpointTooLargeError,
+  CHECKPOINT_HARD_LIMIT_BYTES,
+  CHECKPOINT_WARN_BYTES,
+  createMongoCheckpointRepository,
+  isCheckpointDatabaseAvailable,
+} from '@librechat/data-schemas';
 import type {
   Checkpoint,
   CheckpointListOptions,
@@ -9,9 +15,44 @@ import type {
   CheckpointTuple,
   PendingWrite,
 } from '@langchain/langgraph-checkpoint';
+import type {
+  CheckpointRepository,
+  CheckpointGeneration,
+  CheckpointReference,
+} from '@librechat/data-schemas';
+import type { MongoDBSaverParams } from '@langchain/langgraph-checkpoint-mongodb';
 import type { BaseMessage } from '@librechat/agents/langchain/messages';
 import type { TCheckpointerConfig } from 'librechat-data-provider';
 import type { RunnableConfig } from '@langchain/core/runnables';
+import type { OwnedCheckpointSaverOptions } from './checkpoints/saver';
+import type { ResolvedCheckpointerConfig } from './checkpoints/config';
+import {
+  OwnedMongoSaver,
+  LIBRECHAT_CHECKPOINT_OWNER_KEY,
+  LIBRECHAT_LEGACY_CHECKPOINT_KEY,
+} from './checkpoints/saver';
+import { resolveCheckpointerConfig } from './checkpoints/config';
+
+export {
+  LIBRECHAT_CHECKPOINT_OWNER_KEY,
+  LIBRECHAT_LEGACY_CHECKPOINT_KEY,
+} from './checkpoints/saver';
+export { checkpointOwnerNamespacePrefix } from '../stream/checkpoints';
+
+export { resolveCheckpointerConfig } from './checkpoints/config';
+export {
+  checkpointStorageConfigs,
+  LIBRECHAT_CHECKPOINT_STORAGE_OWNER_KEY,
+} from './checkpoints/storage';
+export type { ResolvedCheckpointerConfig } from './checkpoints/config';
+export { DEFAULT_CHECKPOINT_TTL_SECONDS } from '../stream/checkpoints';
+
+export {
+  setupCheckpointIndexes,
+  CheckpointTooLargeError,
+  CHECKPOINT_HARD_LIMIT_BYTES,
+  CHECKPOINT_WARN_BYTES,
+} from '@librechat/data-schemas';
 
 /**
  * LangGraph reserves `checkpoint_ns` for nested graph namespaces and forcibly
@@ -35,6 +76,16 @@ function generationCheckpointNamespace(config: RunnableConfig): string | undefin
 function isEventActorInvocation(config: RunnableConfig): boolean {
   const value = config.configurable?.[LIBRECHAT_EVENT_ACTOR_INVOCATION_KEY];
   return typeof value === 'string' && value.length > 0;
+}
+
+function retainsEveryCheckpoint(config: RunnableConfig): boolean {
+  // SDK-owned child roots use per-step durability and fork complete checkpoint lineages.
+  // SUBAGENT_THREAD_ID_PREFIX is private to @librechat/agents.
+  const threadId = config.configurable?.thread_id;
+  return (
+    isEventActorInvocation(config) ||
+    (typeof threadId === 'string' && threadId.startsWith('subagent:'))
+  );
 }
 
 /** Prefix every root/subgraph storage namespace with the immutable generation. */
@@ -74,6 +125,15 @@ function fromStorageCheckpointConfig(
     ...storedConfig,
     configurable: {
       ...storedConfig.configurable,
+      ...(requestedConfig.configurable?.[LIBRECHAT_CHECKPOINT_OWNER_KEY] && {
+        [LIBRECHAT_CHECKPOINT_OWNER_KEY]:
+          requestedConfig.configurable[LIBRECHAT_CHECKPOINT_OWNER_KEY],
+      }),
+      ...(requestedConfig.configurable?.[LIBRECHAT_LEGACY_CHECKPOINT_KEY] && {
+        [LIBRECHAT_LEGACY_CHECKPOINT_KEY]:
+          storedConfig.configurable?.[LIBRECHAT_LEGACY_CHECKPOINT_KEY] ??
+          requestedConfig.configurable[LIBRECHAT_LEGACY_CHECKPOINT_KEY],
+      }),
       thread_id: requestedConfig.configurable?.thread_id ?? storedConfig.configurable?.thread_id,
       checkpoint_ns: graphNamespace,
       [LIBRECHAT_CHECKPOINT_NAMESPACE_KEY]: generationNamespace,
@@ -91,20 +151,6 @@ function fromStorageCheckpointTuple(
     ...(tuple.parentConfig && {
       parentConfig: fromStorageCheckpointConfig(tuple.parentConfig, requestedConfig),
     }),
-  };
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/** Mongo filter matching a generation's root and every nested graph namespace. */
-function generationNamespaceFilter(checkpointNamespace: string): string | { $regex: string } {
-  if (checkpointNamespace === '') {
-    return '';
-  }
-  return {
-    $regex: `^${escapeRegExp(checkpointNamespace)}(?:\\${CHECKPOINT_NAMESPACE_SEPARATOR}|$)`,
   };
 }
 
@@ -207,20 +253,18 @@ function hasResumableWrite(writes: PendingWrite[]): boolean {
  * so this is effectively interrupt-only and the common path writes nothing; the broader
  * real-channel rule just keeps it honest for delta graphs.
  *
- * **Invariant.** Correctness depends on `durability: 'exit'` (which the SDK sets whenever a
- * checkpointer is active): exactly one parentless boundary checkpoint per run, with its
- * `putWrites` ordered before its `put`. Under per-step durability LangGraph instead emits
- * `put`-before-`putWrites` for chained checkpoints — the anchor would arrive too late and a
- * checkpoint could be wrongly discarded. The SDK never runs HITL that way; if that ever changes,
- * this saver must be revisited (a parent-based guard is NOT viable — a resumed turn's clean
- * completion is itself a parented, write-less checkpoint that we correctly discard).
+ * **Invariant.** Lazy retention requires exit durability and `putWrites` before `put`.
+ * SDK-owned `subagent:` threads bypass it: children use per-step durability (`put` before
+ * `putWrites`), fork complete lineages on resume, and recover clean completion heads.
+ * Event-actor invocations also retain every checkpoint. Both use the same size and storage
+ * guards; ordinary chat exits keep the zero-write fast path.
  *
  * **Correctness.** Checkpoints with resumable writes (interrupt + real-channel/delta anchor) and
  * the writes themselves persist exactly as before, so resume is unchanged. The write-less clean
  * checkpoint (and the now-discarded error-only checkpoint) was only ever written-then-pruned, so
  * not writing it is observationally equivalent; the pre-run prune + Mongo TTL remain the
  * backstops. The saver overrides every config-bearing read/write path to apply
- * generation storage scoping; `deleteThread` and `setup` remain inherited.
+ * generation storage scoping; `deleteThread` and `setup` delegate to the injected repository.
  */
 /** A bookkeeping-only pending-write batch held until its checkpoint's fate is decided. */
 interface BufferedWriteBatch {
@@ -229,69 +273,22 @@ interface BufferedWriteBatch {
 }
 
 /**
- * MongoDB's hard per-document ceiling. A checkpoint whose serialized state pushes its
- * document past this cannot be stored — the driver throws `BSONObjectTooLarge` (code 10334).
- */
-const MAX_BSON_DOCUMENT_BYTES = 16 * 1024 * 1024;
-
-/**
- * Headroom reserved below {@link MAX_BSON_DOCUMENT_BYTES} for a checkpoint document's
- * non-state fields (ids, metadata, `metadata_search`, BSON framing). The serialized
- * `checkpoint` blob dominates the document; this margin covers everything else so the guard
- * rejects before Mongo does — with a legible error instead of a raw driver failure.
- */
-const CHECKPOINT_SIZE_HEADROOM_BYTES = 1024 * 1024;
-
-/**
- * Reject a checkpoint whose serialized state exceeds this. The pause is unrecoverable either
- * way (the document can't be written), so failing here as a typed {@link CheckpointTooLargeError}
- * turns an opaque `BSONObjectTooLarge` crash into an actionable one.
- */
-export const CHECKPOINT_HARD_LIMIT_BYTES: number =
-  MAX_BSON_DOCUMENT_BYTES - CHECKPOINT_SIZE_HEADROOM_BYTES;
-
-/**
- * Warn once a persisted checkpoint crosses this soft threshold (~50% of the ceiling), so a
- * conversation's checkpoint growth is visible in logs well before it reaches the hard limit.
- */
-export const CHECKPOINT_WARN_BYTES: number = 8 * 1024 * 1024;
-
-/**
- * A durable checkpoint whose serialized state exceeds {@link CHECKPOINT_HARD_LIMIT_BYTES} — more
- * than MongoDB can hold in a single document. Thrown BEFORE the doomed write so the run fails
- * with a clear, typed message instead of a raw driver `BSONObjectTooLarge`. The checkpoint cannot
- * be persisted regardless of how it is handled upstream, so a durable resume is impossible.
- */
-export class CheckpointTooLargeError extends Error {
-  readonly code = 'CHECKPOINT_TOO_LARGE';
-  constructor(
-    readonly bytes: number,
-    readonly limit: number,
-    readonly threadId?: string,
-  ) {
-    const mb = (n: number): string => (n / 1024 / 1024).toFixed(1);
-    super(
-      `Checkpoint state is ${mb(bytes)} MB, over the ${mb(limit)} MB durable limit. ` +
-        'This conversation carries too much state to resume — large tool outputs or inlined ' +
-        'media are the usual cause. Start a new conversation or reduce context.',
-    );
-    this.name = 'CheckpointTooLargeError';
-  }
-}
-
-/**
  * Construction options for {@link LazyMongoSaver}: the base saver options plus optional
  * size-guard overrides. The overrides default to the module thresholds and exist so tests can
  * exercise the guard at small sizes; production always uses the defaults.
  */
-export type LazyMongoSaverOptions = ConstructorParameters<typeof MongoDBSaver>[0] & {
+interface LazyCheckpointLimits {
+  /** Trusted root conversation for child payload cleanup, never derived from child IDs. */
+  conversationId?: string;
   /** Soft warn threshold in bytes. Defaults to {@link CHECKPOINT_WARN_BYTES}. */
   warnBytes?: number;
   /** Hard reject limit in bytes. Defaults to {@link CHECKPOINT_HARD_LIMIT_BYTES}. */
   hardLimitBytes?: number;
-};
+}
 
-export class LazyMongoSaver extends MongoDBSaver {
+export type LazyMongoSaverOptions = MongoDBSaverParams & LazyCheckpointLimits;
+
+export class LazyMongoSaver extends OwnedMongoSaver {
   /** checkpoint id → time the resumable `putWrites` anchoring it arrived; consumed by `put`. */
   private readonly writeAnchorIds = new Map<string, number>();
   /** checkpoint id → time its anchored `put` persisted it, so a bookkeeping batch that lands
@@ -305,7 +302,9 @@ export class LazyMongoSaver extends MongoDBSaver {
   /** Hard limit (bytes) past which a checkpoint is refused with {@link CheckpointTooLargeError}. */
   private readonly hardLimitBytes: number;
 
-  constructor(options: LazyMongoSaverOptions) {
+  constructor(options: OwnedCheckpointSaverOptions & LazyCheckpointLimits);
+  constructor(options: LazyMongoSaverOptions);
+  constructor(options: OwnedCheckpointSaverOptions & LazyCheckpointLimits) {
     const { warnBytes, hardLimitBytes, ...mongoOptions } = options;
     super(mongoOptions);
     this.warnBytes = warnBytes ?? CHECKPOINT_WARN_BYTES;
@@ -343,7 +342,7 @@ export class LazyMongoSaver extends MongoDBSaver {
     taskId: string,
   ): Promise<void> {
     const storageConfig = toStorageCheckpointConfig(config);
-    if (isEventActorInvocation(config)) {
+    if (retainsEveryCheckpoint(config)) {
       return super.putWrites(storageConfig, writes, taskId);
     }
     const checkpointId = config.configurable?.checkpoint_id as string | undefined;
@@ -401,7 +400,7 @@ export class LazyMongoSaver extends MongoDBSaver {
     checkpoint: Checkpoint,
     metadata: CheckpointMetadata,
   ): Promise<RunnableConfig> {
-    if (isEventActorInvocation(config)) {
+    if (retainsEveryCheckpoint(config)) {
       await this.assertCheckpointFitsDocument(config, checkpoint, metadata);
       const persisted = await super.put(toStorageCheckpointConfig(config), checkpoint, metadata);
       logger.debug(
@@ -477,7 +476,7 @@ export class LazyMongoSaver extends MongoDBSaver {
    * {@link hardLimitBytes} — BEFORE the write, so an oversize pause fails legibly rather than as a
    * raw `BSONObjectTooLarge`. Serializes with the same `serde` the base `put` uses, so the measured
    * bytes match what would be stored. The extra serialization runs only when a checkpoint is
-   * selected for durable retention: HITL pauses and event-actor invocation heads.
+   * selected for durable retention: HITL pauses, subagents, and event-actor invocation heads.
    */
   private async assertCheckpointFitsDocument(
     config: RunnableConfig,
@@ -496,9 +495,7 @@ export class LazyMongoSaver extends MongoDBSaver {
     // cover ids and BSON framing.
     const [, serializedCheckpoint] = await this.serde.dumpsTyped(checkpoint);
     const [, serializedMetadata] = await this.serde.dumpsTyped(metadata);
-    const metadataSearchBytes = mongoose.mongo.BSON.calculateObjectSize(
-      metadata as unknown as Record<string, unknown>,
-    );
+    const metadataSearchBytes = this.repository.measureMetadata(metadata);
     const bytes =
       serializedCheckpoint.byteLength + serializedMetadata.byteLength + metadataSearchBytes;
     const threadId = config.configurable?.thread_id as string | undefined;
@@ -541,21 +538,6 @@ function sweepStale<T>(map: Map<string, T>, timeOf: (value: T) => number): void 
   }
 }
 
-/** Default approval window and checkpoint TTL: 24h. */
-export const DEFAULT_CHECKPOINT_TTL_SECONDS = 86400;
-
-const DEFAULT_CHECKPOINT_COLLECTION = 'agent_checkpoints';
-const DEFAULT_CHECKPOINT_WRITES_COLLECTION = 'agent_checkpoint_writes';
-
-/** Checkpointer settings with all defaults applied. */
-export interface ResolvedCheckpointerConfig {
-  type: 'mongo' | 'memory';
-  /** Approval window / TTL in seconds. */
-  ttlSeconds: number;
-  checkpointCollectionName: string;
-  checkpointWritesCollectionName: string;
-}
-
 /**
  * Exact checkpoint ids present before a legacy, unscoped generation is claimed.
  *
@@ -563,31 +545,7 @@ export interface ResolvedCheckpointerConfig {
  * Legacy jobs share storage, so cleanup deletes only this captured set; a later
  * replacement's fresh checkpoint ids cannot be removed by the delayed cleanup.
  */
-export interface AgentCheckpointGeneration {
-  threadId: string;
-  /** Nonempty saver-level generation scope. Missing means a legacy
-   * thread-wide capture; an empty string is invalid because it would omit the
-   * legacy generation's nested LangGraph namespaces during deletion. */
-  checkpointNamespace?: string;
-  checkpointIds: string[];
-}
-
-/**
- * Apply defaults to the YAML `endpoints.agents.checkpointer` block. Mirrors
- * {@link resolveRecursionLimit} — the schema stays descriptive, defaults live here.
- */
-export function resolveCheckpointerConfig(
-  cfg: TCheckpointerConfig | undefined,
-): ResolvedCheckpointerConfig {
-  return {
-    type: cfg?.type ?? 'mongo',
-    ttlSeconds:
-      typeof cfg?.ttl === 'number' && cfg.ttl > 0 ? cfg.ttl : DEFAULT_CHECKPOINT_TTL_SECONDS,
-    checkpointCollectionName: cfg?.checkpointCollectionName ?? DEFAULT_CHECKPOINT_COLLECTION,
-    checkpointWritesCollectionName:
-      cfg?.checkpointWritesCollectionName ?? DEFAULT_CHECKPOINT_WRITES_COLLECTION,
-  };
-}
+export type AgentCheckpointGeneration = CheckpointGeneration;
 
 /** Approval-window milliseconds from the resolved config; drives pending-action expiry. */
 export function getApprovalTtlMs(cfg: TCheckpointerConfig | undefined): number {
@@ -654,7 +612,7 @@ export async function hasDurableAgentInterruptCheckpoint(
  * One saver per process, built lazily on first use so `setup()` (index creation)
  * runs exactly once. Keyed by the resolved settings so a config change rebuilds.
  */
-let saverPromise: Promise<MongoDBSaver | undefined> | undefined;
+let saverPromise: Promise<LazyMongoSaver | undefined> | undefined;
 let cachedKey: string | undefined;
 
 function settingsKey(resolved: ResolvedCheckpointerConfig): string {
@@ -671,12 +629,13 @@ function settingsKey(resolved: ResolvedCheckpointerConfig): string {
  */
 export async function getAgentCheckpointer(
   cfg: TCheckpointerConfig | undefined,
-): Promise<MongoDBSaver | undefined> {
+  conversationId?: string,
+): Promise<LazyMongoSaver | undefined> {
   const resolved = resolveCheckpointerConfig(cfg);
   if (resolved.type === 'memory') {
     return undefined;
   }
-  if (mongoose.connection.readyState !== 1) {
+  if (!isCheckpointDatabaseAvailable()) {
     logger.warn(
       '[checkpointer] Mongoose not connected; durable agent continuations will use an in-process checkpointer this turn and will not survive a restart or resolve on another replica.',
     );
@@ -688,14 +647,11 @@ export async function getAgentCheckpointer(
     cachedKey = key;
     saverPromise = buildMongoSaver(resolved);
   }
-  return saverPromise;
+  const saver = await saverPromise;
+  return saver && conversationId ? createMongoSaver(resolved, conversationId) : saver;
 }
 
-export interface AgentEventCheckpointReference {
-  threadId: string;
-  checkpointId: string;
-  checkpointNs: string;
-}
+export type AgentEventCheckpointReference = CheckpointReference;
 
 export interface AgentEventCheckpointMessageOverlay {
   source: string;
@@ -742,6 +698,7 @@ function eventActorRunnableConfig(
   reference: Pick<AgentEventCheckpointReference, 'threadId' | 'checkpointNs'>,
   invocationId: string,
   checkpointId?: string,
+  owner?: string,
 ): RunnableConfig {
   return {
     configurable: {
@@ -749,6 +706,12 @@ function eventActorRunnableConfig(
       checkpoint_ns: '',
       [LIBRECHAT_CHECKPOINT_NAMESPACE_KEY]: reference.checkpointNs,
       [LIBRECHAT_EVENT_ACTOR_INVOCATION_KEY]: invocationId,
+      ...(owner == null
+        ? {}
+        : {
+            [LIBRECHAT_CHECKPOINT_OWNER_KEY]: owner,
+            ...(checkpointId == null ? {} : { [LIBRECHAT_LEGACY_CHECKPOINT_KEY]: checkpointId }),
+          }),
       ...(checkpointId == null ? {} : { checkpoint_id: checkpointId }),
     },
   };
@@ -761,20 +724,21 @@ export async function forkAgentEventCheckpoint(
   invocationId: string,
   cfg?: TCheckpointerConfig,
   messageOverlay?: AgentEventCheckpointMessageOverlay,
+  owner?: string,
 ): Promise<AgentEventCheckpointReference | null> {
   const saver = await getAgentCheckpointer(cfg);
   if (!saver || checkpointNs.length === 0 || invocationId.length === 0) {
     return null;
   }
   const tuple = await saver.getTuple(
-    eventActorRunnableConfig(source, invocationId, source.checkpointId),
+    eventActorRunnableConfig(source, invocationId, source.checkpointId, owner),
   );
   if (!tuple || tuple.metadata == null || (tuple.pendingWrites?.length ?? 0) > 0) {
     return null;
   }
   const target = { threadId: source.threadId, checkpointNs };
   const persisted = await saver.put(
-    eventActorRunnableConfig(target, invocationId),
+    eventActorRunnableConfig(target, invocationId, undefined, owner),
     applyAgentEventCheckpointMessageOverlay(tuple.checkpoint, messageOverlay),
     tuple.metadata,
   );
@@ -785,57 +749,86 @@ export async function forkAgentEventCheckpoint(
   return { ...target, checkpointId };
 }
 
+/** Historical evidence authorizes only this exact ID, never the whole legacy namespace. */
+export async function deleteAgentEventCheckpointReference(
+  reference: AgentEventCheckpointReference,
+  cfg?: TCheckpointerConfig,
+  owner?: string,
+): Promise<boolean> {
+  const resolved = resolveCheckpointerConfig(cfg);
+  if (resolved.type === 'memory') {
+    return false;
+  }
+  await checkpointRepository(resolved).deleteReference(reference, owner);
+  return true;
+}
+
+/** Consume exact historical proofs in bounded batches, retaining intent on any failure. */
+export async function deleteAgentEventCheckpointReferences(
+  references: readonly AgentEventCheckpointReference[],
+  owner: string,
+  cfg?: TCheckpointerConfig,
+): Promise<void> {
+  const resolved = resolveCheckpointerConfig(cfg);
+  if (resolved.type === 'memory' || references.length === 0) return;
+  await checkpointRepository(resolved).deleteReferences(references, owner);
+}
+
 /** Reads the terminal checkpoint produced inside one invocation namespace. */
 export async function captureAgentEventCheckpoint(
   threadId: string,
   checkpointNs: string,
   invocationId: string,
   cfg?: TCheckpointerConfig,
+  owner?: string,
+  legacyCheckpointId?: string,
 ): Promise<AgentEventCheckpointReference | null> {
   const saver = await getAgentCheckpointer(cfg);
   if (!saver) {
     return null;
   }
-  const tuple = await saver.getTuple(
-    eventActorRunnableConfig({ threadId, checkpointNs }, invocationId),
+  let tuple = await saver.getTuple(
+    eventActorRunnableConfig({ threadId, checkpointNs }, invocationId, undefined, owner),
   );
+  if (legacyCheckpointId != null && (tuple == null || tuple.checkpoint.id < legacyCheckpointId)) {
+    tuple = await saver.getTuple(
+      eventActorRunnableConfig({ threadId, checkpointNs }, invocationId, legacyCheckpointId, owner),
+    );
+  }
   const checkpointId = tuple?.checkpoint.id;
   return typeof checkpointId === 'string' && checkpointId.length > 0
     ? { threadId, checkpointId, checkpointNs }
     : null;
 }
 
+function checkpointRepository(resolved: ResolvedCheckpointerConfig): CheckpointRepository {
+  return createMongoCheckpointRepository({
+    checkpointCollectionName: resolved.checkpointCollectionName,
+    checkpointWritesCollectionName: resolved.checkpointWritesCollectionName,
+    ttl: resolved.ttlSeconds,
+  });
+}
+
+function createMongoSaver(
+  resolved: ResolvedCheckpointerConfig,
+  conversationId?: string,
+): LazyMongoSaver {
+  return new LazyMongoSaver({ conversationId, repository: checkpointRepository(resolved) });
+}
+
 async function buildMongoSaver(
   resolved: ResolvedCheckpointerConfig,
-): Promise<MongoDBSaver | undefined> {
+): Promise<LazyMongoSaver | undefined> {
   try {
-    const saver = new LazyMongoSaver({
-      // mongoose vends the live MongoClient; reuse it instead of opening a second
-      // connection. The driver type is structurally identical but resolves to a
-      // different `mongodb` copy than checkpoint-mongodb's, hence the cast.
-      client: mongoose.connection.getClient() as unknown as ConstructorParameters<
-        typeof MongoDBSaver
-      >[0]['client'],
-      // MongoDBSaver calls MongoClient.db(dbName). Passing no name makes that
-      // resolve from the driver's URI default, which is not guaranteed to be the
-      // database Mongoose selected (for example when Mongoose connected with a
-      // dbName override). Every capture/delete path below uses connection.db, so
-      // bind the saver to that exact database as well or a pause can be written to
-      // one database while LibreChat looks for it in another.
-      dbName: mongoose.connection.db?.databaseName,
-      checkpointCollectionName: resolved.checkpointCollectionName,
-      checkpointWritesCollectionName: resolved.checkpointWritesCollectionName,
-      // TTL index on `upserted_at`: an unresolved paused run is reclaimed after the
-      // approval window, so a forgotten approval can never leak checkpoints forever.
-      ttl: resolved.ttlSeconds,
-    });
-    const errors = await saver.setup();
+    const saver = createMongoSaver(resolved);
+    const errors = await setupCheckpointIndexes(saver);
     if (errors.length > 0) {
       logger.warn(
         '[checkpointer] MongoDBSaver.setup() reported errors (checkpoint indexes may be incomplete):',
         errors,
       );
     }
+    await saver.repository.setupOwnershipIndexes();
     logger.info('[checkpointer] Durable Mongo checkpointer ready for agent continuation');
     return saver;
   } catch (err) {
@@ -880,29 +873,11 @@ export async function captureAgentCheckpointGeneration(
   }
   try {
     const saver = await getAgentCheckpointer(cfg);
-    const db = mongoose.connection.db;
-    if (!saver || !db) {
-      return generation;
-    }
-    const resolved = resolveCheckpointerConfig(cfg);
-    const checkpoints = await db
-      .collection<{ checkpoint_id?: string }>(resolved.checkpointCollectionName)
-      .find(
-        {
-          thread_id: threadId,
-          ...(namespaceScoped && {
-            checkpoint_ns: generationNamespaceFilter(requestedNamespace),
-          }),
-        },
-        { projection: { _id: 0, checkpoint_id: 1 } },
-      )
-      .toArray();
-    generation.checkpointIds = checkpoints.reduce<string[]>((ids, checkpoint) => {
-      if (typeof checkpoint.checkpoint_id === 'string') {
-        ids.push(checkpoint.checkpoint_id);
-      }
-      return ids;
-    }, []);
+    if (!saver) return generation;
+    generation.checkpointIds = await saver.repository.captureGeneration(
+      threadId,
+      namespaceScoped ? requestedNamespace : undefined,
+    );
   } catch (err) {
     logger.warn(
       `[checkpointer] Failed to capture checkpoint generation for thread ${threadId}:`,
@@ -924,7 +899,7 @@ export async function captureAgentCheckpointGeneration(
  * @param threadId - the LangGraph `thread_id` (LibreChat's conversationId).
  * @param generation - when present, delete only the checkpoint ids captured for
  * this resumed generation; omitted by legacy callers that intentionally prune
- * the entire thread.
+ * the untagged legacy rows on the thread.
  */
 export async function deleteAgentCheckpoint(
   threadId: string | undefined,
@@ -937,68 +912,15 @@ export async function deleteAgentCheckpoint(
   }
   const saver = await getAgentCheckpointer(cfg);
   if (!saver) {
+    if (options?.throwOnError && resolveCheckpointerConfig(cfg).type !== 'memory')
+      throw new Error('Checkpoint database is unavailable');
     return;
   }
   try {
-    if (generation) {
-      if (generation.threadId !== threadId || generation.checkpointIds.length === 0) {
-        return;
-      }
-      if (
-        Object.prototype.hasOwnProperty.call(generation, 'checkpointNamespace') &&
-        (generation.checkpointNamespace ?? '') === ''
-      ) {
-        throw new Error(
-          'Legacy checkpoint cleanup requires a thread-wide captured generation without an empty namespace marker',
-        );
-      }
-      const db = mongoose.connection.db;
-      if (!db) {
-        return;
-      }
-      const resolved = resolveCheckpointerConfig(cfg);
-      const filter = {
-        thread_id: threadId,
-        ...(Object.prototype.hasOwnProperty.call(generation, 'checkpointNamespace') && {
-          checkpoint_ns: generationNamespaceFilter(generation.checkpointNamespace ?? ''),
-        }),
-        checkpoint_id: { $in: generation.checkpointIds },
-      };
-      await Promise.all([
-        db.collection(resolved.checkpointCollectionName).deleteMany(filter),
-        db.collection(resolved.checkpointWritesCollectionName).deleteMany(filter),
-      ]);
-      return;
-    }
-    if (Object.prototype.hasOwnProperty.call(options ?? {}, 'checkpointNamespace')) {
-      const checkpointNamespace = options?.checkpointNamespace ?? '';
-      /** An explicit empty namespace denotes a legacy/pre-isolation job, not
-       * an immutable storage scope. Thread-wide deletion could erase a newer
-       * v2 replacement, while filtering `checkpoint_ns: ''` would strand the
-       * legacy job's nested subgraphs. Such callers must capture a thread-wide
-       * immutable id set, verify their job epoch after that capture, and pass
-       * the resulting `generation` above. */
-      if (checkpointNamespace === '') {
-        throw new Error(
-          'Legacy checkpoint cleanup requires a captured checkpoint generation, not an empty namespace',
-        );
-      }
-      const db = mongoose.connection.db;
-      if (!db) {
-        return;
-      }
-      const resolved = resolveCheckpointerConfig(cfg);
-      const filter = {
-        thread_id: threadId,
-        checkpoint_ns: generationNamespaceFilter(checkpointNamespace),
-      };
-      await Promise.all([
-        db.collection(resolved.checkpointCollectionName).deleteMany(filter),
-        db.collection(resolved.checkpointWritesCollectionName).deleteMany(filter),
-      ]);
-      return;
-    }
-    await saver.deleteThread(threadId);
+    const namespace = Object.prototype.hasOwnProperty.call(options ?? {}, 'checkpointNamespace')
+      ? (options?.checkpointNamespace ?? '')
+      : undefined;
+    await saver.repository.deleteGeneration(threadId, generation, namespace);
   } catch (err) {
     logger.warn(`[checkpointer] Failed to delete checkpoints for thread ${threadId}:`, err);
     if (options?.throwOnError) {
@@ -1007,48 +929,33 @@ export async function deleteAgentCheckpoint(
   }
 }
 
-/**
- * Bulk variant of {@link deleteAgentCheckpoint} for terminal transitions that cover MANY
- * threads at once — deleting conversations, "delete all", account deletion. One indexed
- * `deleteMany` per collection instead of two round-trips per thread. Deletes through the
- * same live mongoose connection the saver is built on, using the same resolved collection
- * names; like the single-thread variant it no-ops in memory mode or before Mongo is
- * connected, and never throws (the conversations are already gone — the Mongo TTL remains
- * the backstop for anything this misses).
- *
- * @param threadIds - LangGraph `thread_id`s (LibreChat conversationIds); falsy entries skipped.
- */
-export async function deleteAgentCheckpoints(
-  threadIds: Array<string | null | undefined> | undefined,
+/** Erase only payload rows carrying this authenticated actor owner. */
+export async function deleteOwnedActorCheckpointScope(
+  threadId: string,
+  checkpointNs: string,
+  owner: string,
   cfg?: TCheckpointerConfig,
 ): Promise<void> {
-  const ids = (threadIds ?? []).filter((id): id is string => Boolean(id));
-  if (ids.length === 0) {
-    return;
-  }
-  // Reuse the saver gate: memory mode / no connection ⇒ nothing durable to delete.
-  const saver = await getAgentCheckpointer(cfg);
-  if (!saver) {
-    return;
+  const resolved = resolveCheckpointerConfig(cfg);
+  if (resolved.type === 'memory') return;
+  await checkpointRepository(resolved).deleteOwnedScope(threadId, checkpointNs, owner);
+}
+
+/** Delete durable rows by authenticated ownership, independently of job/receipt lifetimes. */
+export async function deleteOwnedAgentCheckpoints(
+  userId: string,
+  tenantId: string | undefined,
+  conversationIds: readonly string[] | undefined,
+  cfg?: TCheckpointerConfig,
+): Promise<void> {
+  if (!userId) {
+    throw new Error('Checkpoint cleanup requires an owner');
   }
   const resolved = resolveCheckpointerConfig(cfg);
-  try {
-    const db = mongoose.connection.db;
-    if (!db) {
-      return;
-    }
-    await Promise.all([
-      db.collection(resolved.checkpointCollectionName).deleteMany({ thread_id: { $in: ids } }),
-      db
-        .collection(resolved.checkpointWritesCollectionName)
-        .deleteMany({ thread_id: { $in: ids } }),
-    ]);
-  } catch (err) {
-    logger.warn(
-      `[checkpointer] Failed to bulk-delete checkpoints for ${ids.length} thread(s):`,
-      err,
-    );
+  if (resolved.type === 'memory' || conversationIds?.length === 0) {
+    return;
   }
+  await checkpointRepository(resolved).deleteOwned(userId, tenantId, conversationIds);
 }
 
 /** Test-only: drop the memoized saver so a fresh build is forced. */
