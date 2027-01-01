@@ -85,6 +85,7 @@ const {
 } = require('~/models');
 const initializeOAuthReconnectManager = require('./services/initializeOAuthReconnectManager');
 const { capabilityContextMiddleware } = require('./middleware/roles/capabilities');
+const requireLoginForFiles = require('./middleware/requireLoginForFiles');
 const createValidateImageRequest = require('./middleware/validateImageRequest');
 const { initializeGitHubSkillSync } = require('./services/Skills/sync');
 const { startSkillDeletionSweep } = require('./services/Skills/deletion');
@@ -421,7 +422,7 @@ const startServer = async () => {
   app.use(staticCache(appConfig.paths.dist));
   app.use(staticCache(appConfig.paths.fonts));
   app.use(staticCache(appConfig.paths.assets));
-  app.use('/files', staticCache(appConfig.paths.files));
+  app.use('/files', requireLoginForFiles, staticCache(appConfig.paths.files));
 
   if (telemetry.enabled) {
     app.use(telemetry.telemetryMiddleware);
